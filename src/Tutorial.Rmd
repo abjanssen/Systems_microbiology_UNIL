@@ -1,0 +1,1179 @@
+---
+title: "CRISPRi-seq analysis tutorial"
+knit: (function(input, ...) {
+    rmarkdown::render(input, output_dir = "../dist", envir = globalenv())
+  })
+output: 
+  html_document: 
+    toc: yes
+    toc_float:
+      collapsed: yes
+      smooth_scroll: yes
+    number_sections: yes
+    theme: readable
+    highlight: tango
+    toc_depth: 5
+---
+
+<style type="text/css">
+.main-container {
+  max-width: 100% !important;
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 20px;
+  padding-right: 20px;
+}
+.dataTables_wrapper {
+  overflow-x: auto;
+}
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", out.width = "100%", fig.asp = 0.6)
+options(DT.options = list(scrollX = TRUE))
+```
+
+```{r, echo = FALSE, eval = TRUE}
+library(DT)
+```
+
+```{r, echo = FALSE, eval = FALSE}
+For extended documentation on R markdown, this is a good resource.
+https://yihui.org/rmarkdown-cookbook/rstudio-visual
+```
+
+For your own analysis, open a new R script and work from there. 
+
+Save all files and this script in a dedicated folder on your computer. You can copy paste code from this tutorial, but change file names and paths according to the location of the data on your computer.  
+
+In this example, the data from students from a previous year is analyzed.
+
+In this example experiment, the _Streptococcus pneumoniae_ D39V CRISPRi library was incubated in a combination of 2 dCas9-inducer conditions (anhydrotetracycline (ATC)), and 2 antibiotic conditions (with and without linezolid). This experimental setup is a classical chemogenetic screen, and allows us to find genes that are involved in susceptibility to linezolid
+
+Thus we had 4 different conditions: \
+1) no ATC, no linezolid \
+2) with ATC, no linezolid \
+3) no ATC, with linezolid \
+4) with ATC, with linezolid
+
+Each of the four conditions was performed in four replicates. 
+
+One of the main packages that we will use here, is DESeq2. This package has been developed to perform differential abundance analyses. In general, a lot of information, including frequently misunderstood concepts, code and FAQ, can be found in the vignette: <https://www.bioconductor.org/packages/devel/bioc/vignettes/DESeq2/inst/doc/DESeq2.html>
+
+# Prepare your workspace
+## Install and load required packages
+
+We start out by installing the packages that we will need in this analysis. \
+You only have to do this once.
+```{r, echo = TRUE, eval = FALSE}
+# CRAN packages
+install.packages("BiocManager") # installs Bioconductor packages (below)
+install.packages("DT") # easy tables
+install.packages("ggbeeswarm") # making beeswarm plots
+install.packages("ggplot2") # easy pretty plots
+install.packages("ggrepel") # adding labels to plots
+install.packages("ggtext") # customizing label typesetting on plots
+install.packages("patchwork") # combine multiple plots into one frame
+install.packages("pheatmap") # quick heatmaps
+install.packages("plotly") # make interactive version of plots
+install.packages("readxl") # reading Excel files
+install.packages("reshape2") # easy table format conversion
+install.packages("scales") # making pretty units for numbers
+install.packages("viridis") # colorblind-friendly continuous color palette
+install.packages("writexl") # write results to Excel files
+
+# Bioconductor packages
+BiocManager::install("clusterProfiler") # enables KEGG pathway analysis
+BiocManager::install("DESeq2") # differential abundance analysis
+BiocManager::install("pathview") # enable visualization of KEGG pathway analysis results
+```
+
+After successful installation, load the packages for further use:
+```{r, echo=TRUE, eval = TRUE}
+library(clusterProfiler)
+library(DESeq2)
+library(DT)
+library(ggbeeswarm)
+library(ggplot2)
+library(ggrepel)
+library(ggtext)
+library(patchwork)
+library(pathview)
+library(pheatmap)
+library(plotly)
+library(readxl)
+library(reshape2)
+library(scales)
+library(viridis)
+library(writexl)
+```
+
+## Prepare folder structure and data
+It is good working practice to create several subfolders in your project folder. This keeps things nice and tidy.
+
+```{r, echo = TRUE, eval = FALSE}
+PATH_working_directory <- "/Your/Path/Here"
+setwd(PATH_working_directory)
+dir.create("./results") # This is where your results go
+dir.create("./data") # This is where your input files go
+dir.create("./src") # This is where you save your scripts
+dir.create("./envs") # This is where you could save your R workspace
+dir.create("./docs") # This is where any other files go
+```
+
+Now, set the paths to the files that we need
+```{r, eval = TRUE, echo = FALSE}
+#Just for me, not for thee
+PATH_counts <- "../data/compiled.csv"
+PATH_coldata <- "../data/coldata.xlsx"
+PATH_sgRNAinfo <- "../data/sgRNA_information.csv"
+PATH_locustagconversion <- "../data/locus_tag_conversion.csv"
+```
+
+```{r, eval = FALSE, echo = TRUE}
+PATH_counts <- "./data/compiled.csv"
+PATH_coldata <- "./data/coldata.xlsx"
+PATH_sgRNAinfo <- "./data/sgRNA_information.csv"
+PATH_locustagconversion <- "./data/locus_tag_conversion.csv"
+```
+
+## Variable definition
+Now that we have set up our project folder, we can start to define our analysis parameters.
+It is good practice to define the parameters that will not change in your analysis, at the very beginning. This way, you cannot mix up results if you have to rerun the analysis. The parameters for hypothesis testing in the differential enrichment analysis are:
+
+* `alpha_test`: cutoff threshold under which p-value is considered "significant"
+* `log2FC_test`: cutoff threshold above which absolute log2 fold change (i.e., the fitness) is considered biologically meaningful. Notice this is on the log scale, so setting it to 1 means we are interested in CRISPRi strains (i.e., sgRNAs) that are **at least** two-fold (because 2^1=2) enriched ("costly target genes") or depleted ("essential target genes") upon dCas9 induction. 
+
+```{r, echo = TRUE, eval = TRUE}
+alpha_test <- 0.05
+log2FC_test <- 1
+```
+
+# Loading the data into R
+We need four files for this analysis: \
+1) the sgRNA count data file ('count data'): output file from 2FAST2Q with the counts of the sgRNAs. \
+2) the columns data file ('coldata'): per column of the count data we need to describe what the conditions were. \
+3) the sgRNA information file ('sgRNA info'): a table with for each sgRNA information such as the target gene names. \
+4) the file that converts our locus tags to the locus tags more commonly used in the _Streptococcus pneumoniae_ field.
+
+## Load the sgRNA counts
+Read in the file:
+```{r, echo = TRUE, eval = TRUE}
+raw_counts <- read.csv(PATH_counts, check.names = FALSE)
+```
+
+After loading this file looks like:
+```{r, echo = FALSE, eval = TRUE}
+datatable(raw_counts)
+```
+
+However, we want this input for DESeq2 to be in a matrix format, with sgRNAs as row names:
+```{r, echo = TRUE, eval = TRUE}
+# Take off the 1st column with the sgRNA names
+counts <- as.matrix(raw_counts[, -1]) 
+
+# Set sgRNA names as rownames instead
+rownames(counts) <- raw_counts[, 1] 
+```
+
+Now your sgRNA counts table looks like:
+```{r, echo = FALSE, eval = TRUE}
+datatable(counts)
+```
+
+## Load the coldata file:
+Read in the file:
+```{r, echo = TRUE, eval = TRUE}
+coldata_raw <- read_excel(PATH_coldata)
+```
+
+After loading this file looks like:
+```{r, echo = FALSE, eval = TRUE}
+datatable(coldata_raw)
+```
+
+We want this input for DESeq2 to be in data frame format, with sample names as rownames:
+```{r, echo = TRUE, eval = TRUE}
+# Convert coldata matrix into a data frame
+coldata <- as.data.frame(coldata_raw)
+
+# Set rownames names
+rownames(coldata) <- coldata$sample
+```
+
+Now your coldata looks like:
+```{r, echo = FALSE, eval = TRUE}
+datatable(coldata)
+```
+
+## Load the sgRNA information file:
+Read in the file:
+```{r, echo = TRUE, eval = TRUE}
+sgRNA_information <- read.csv(PATH_sgRNAinfo, check.names = FALSE)
+```
+
+After loading this file looks like:
+Take a note of the information included in the file, such as targeted genes, off target genes, and binding strengths
+```{r, echo = FALSE, eval = TRUE}
+datatable(sgRNA_information)
+```
+
+Check the column names for the count data, and the row names for the coldata:
+```{r, echo = TRUE, eval = TRUE}
+# Check the column names for the count data:
+colnames(counts)
+
+# Check the row names for the coldata:
+rownames(coldata)
+```
+
+Are they all the same?
+```{r, echo = TRUE, eval = TRUE}
+all.equal(colnames(counts), rownames(coldata))
+```
+
+
+Now also check the order and length of sgRNAs in the sgRNA_information versus those in sgRNA counts:
+```{r, echo = TRUE, eval = TRUE}
+# Check the row names for the count data:
+head(rownames(counts))
+
+# Check the row names for the sgRNA information:
+head(sgRNA_information$sgRNA_name)
+```
+Are they all the same?
+```{r, echo = TRUE, eval = TRUE}
+all.equal(rownames(counts), sgRNA_information$sgRNA_name)
+```
+
+
+Now load the file that we will use later to convert the locus tags
+```{r, echo = TRUE, eval = TRUE}
+  all_match_locus_tags <- read.csv(PATH_locustagconversion, header = FALSE)
+  colnames(all_match_locus_tags) <- c("prokka_tag", "formal_tag")  
+```
+
+> Checkpoint!
+
+Make sure that the following match perfectly, otherwise you will run into troubles later:
+1) Column names of your count data versus row names of your coldata
+2) Order/length of sgRNAs in the sgRNA_information versus those in sgRNA counts 
+
+Great work, we have now successfully loaded the data into R!
+
+# Raw data exploration
+Before starting a detailed analysis, you always want to first explore the data in its raw form. By exploring the data in its raw form, we can determine the quality of the data. Even if it’s just to get a feeling for what they look like, whether they were read into R correctly, or if you can already spot extreme values or potential biases. 
+
+Here, we will use ggplot to do our visualizations. For ggplot however, we need our data to have a specific format: the tidy format. The tidy format is one row = one observation, and one column = one variable. We can easily convert the counts matrix to tidy format using the 'reshape2' package. 
+
+For reasons of possibly conflicting packages, we are forced to specify that 'melt()' comes from the 'reshape2' package this one time 
+```{r, echo = TRUE, eval = TRUE}
+counts_tidy <- reshape2::melt(counts)
+
+colnames(counts_tidy) <- c("sgRNA", "sample_name", "count")
+```
+
+After melting, your data looks like:
+```{r, echo = FALSE, eval = TRUE}
+datatable(counts_tidy)
+```
+
+Now, we add sample information to each row:
+```{r, echo = TRUE, eval = TRUE}
+counts_tidy <- cbind(counts_tidy, coldata[match(counts_tidy$sample_name, coldata$sample), ])
+```
+
+Result:
+```{r, echo = FALSE, eval = TRUE}
+datatable(counts_tidy)
+```
+
+## Beeswarm plot
+Now lets plot the sgRNA counts per sample:
+```{r, echo = TRUE, eval = TRUE}
+counts_raw_plot <- ggplot(counts_tidy, 
+                          aes(x = condition, y = count, col = induction, group = interaction(replicate, induction, condition))) +
+                          geom_quasirandom(dodge.width = 1)
+
+counts_raw_plot
+
+# Try replacing 'geom_quasirandom()' with 'geom_violin()' to see how that changes the plot.
+```
+
+Bonus: let's make it a bit prettier.
+```{r, echo = TRUE, eval = TRUE}
+# It's good plotting practice to put the control samples first (here on x-axis)
+counts_tidy$condition <- factor(counts_tidy$condition, 
+                              # determine order of appearance:
+                              levels = c("CY", "Linezolid"))
+
+counts_tidy$induction <- factor(counts_tidy$induction, 
+                              # determine order of appearance:
+                              levels = c("minATC", "plusATC"))
+
+# Plot the data:
+counts_raw_plot <- ggplot(counts_tidy, 
+                   aes(x = condition, y = count, col = induction, group = interaction(replicate, induction, condition))) + 
+                       geom_quasirandom(dodge.width = 1) +
+                       scale_y_continuous(label = comma) +
+                       scale_color_manual(values = c("grey", "tomato")) +
+                       labs(x = NULL, y = "Raw counts") + 
+                       theme_classic(base_size = 16) 
+
+# Plot the plot:
+counts_raw_plot
+```
+
+As we are exploring our raw data, it would be a nice touch to also plot the total number of reads per samples.
+This data is available in the 2FAST2Q output file, but we want to plot this together with the distributions
+
+```{r, echo = TRUE, eval = TRUE}
+# Calculate total number of counts per sample and put in data frame
+counts_sum <- data.frame("sum" = colSums(counts), coldata)
+# define order of appearance of groups as before
+counts_sum$condition <- factor(counts_sum$condition, levels = c("CY", "Linezolid"))
+
+```
+
+This results in the following:
+```{r, echo = FALSE, eval = TRUE}
+datatable(counts_sum)
+```
+
+Now we can use this data to make a plot 
+```{r, echo = TRUE, eval = TRUE}
+# Make a barplot for total read counts
+counts_raw_barplot <- ggplot(counts_sum, 
+                    aes(x = condition,  y = sum,  fill = induction,  group = interaction(replicate, induction, condition), label = sum)) + 
+                    geom_col(position = position_dodge(width = 1), col = "black") + 
+                    geom_text(angle = 90, vjust = 0.5, hjust = 1, position = position_dodge(width = 1), show.legend = FALSE) + 
+                    scale_y_continuous(label = comma) + 
+                    scale_fill_manual(values = c("grey", "tomato")) + 
+                    labs(x = NULL, y = "Total count") + 
+                    theme_classic(base_size = 16) + 
+                    theme(axis.text.x = element_blank())
+
+# Plot the plot:
+counts_raw_barplot
+```
+
+```{r, echo = TRUE, eval = TRUE}
+## Plot the combined plots 
+counts_wrap_plots <- wrap_plots(counts_raw_barplot, counts_raw_plot + theme(legend.position = "none"), 
+                                guides = "collect", 
+                                ncol = 1, heights = c(0.3, 1))
+
+counts_wrap_plots
+```
+
+## Heatmap
+The plot above describes the overall composition of your sgRNA counts. But it doesn't let us link the counts of an sgRNA between different samples. For this, a heatmap is a good tool 
+```{r, echo = TRUE, eval = TRUE}
+# Copy the data
+counts_df_heatmap <- counts
+# Change sample names
+colnames(counts_df_heatmap) <- paste(coldata$condition, 
+                                             coldata$induction, 
+                                             coldata$replicate, 
+                                             sep = "_")
+
+# Draw the heatmap
+counts_heatmap <- pheatmap(t(counts_df_heatmap),
+                           show_colnames = FALSE,
+                           show_rownames = TRUE,
+                           col = viridis(n = 100, option = "magma"), 
+                           main = "Raw counts",
+                           clustering_method = "ward.D",
+                           legend = TRUE
+                           ) 
+
+counts_heatmap
+```
+
+> Question:
+What is your interpretation of these plots? 
+Think about:
+- Distribution of read counts
+- Overall counts
+- Differences in read counts between your conditions
+
+> Question:
+It can happen that there is a large spread in the distribution of the sgRNA counts. Such a large spread can make visualization hard, can you think of a way to solve this? Try to implement that method in your plots.
+
+> Question:
+While you should always look at your raw data, they may still contain biases we would want to correct for. For example, what influence would a difference in total read number per sample coming from the sequencing machine have? Would a difference in read number be of biological interest, or is this a technical artefact?
+
+# Normalized data exploration
+To correct for the differences in read number per sample, you will want to show plots with normalized counts which corrects for a difference in total number of reads. These data are what you use for instance in publications, posters or presentations, because you don’t want people to focus on bias you have already normalized for. It is important however to check both for yourself.
+
+## Get normalized counts
+To make use of the DESeq2 normalization functions, we need to convert our data to an object class that the DESeq2 functions can work with. We have already prepared the files for this:
+```{r, echo = TRUE, eval = TRUE}
+dds <- DESeqDataSetFromMatrix(countData = counts, 
+                                   colData = coldata, 
+                                   design = ~ condition * induction)
+```
+
+In this command, the 'design' will later be used to perform the differential abundance analysis.
+
+Remember that you can always run an object to see what's in it:
+```{r, echo = TRUE, eval = TRUE}
+# Call the raw dds object
+dds
+
+# The first rows of counts, extracted from the dds object
+head(counts(dds))
+
+# The first rows of coldata, extracted from the dds object
+head(colData(dds))
+```
+
+The count normalization normally performed under the hood by DESeq2 is easily obtained as follows:
+```{r, echo = TRUE, eval = TRUE}
+# compute normalization factors
+dds <- estimateSizeFactors(dds)
+# extract normalized counts
+counts_normalized <- counts(dds, normalized = TRUE)
+```
+
+The normalized data looks as follow:
+```{r, echo = FALSE, eval = TRUE}
+datatable(counts_normalized)
+```
+
+## Explore normalized counts
+Now that we have the normalized sgRNA counts, reproduce the plots that we have made above for the raw counts, but instead make them using the normalized counts.
+
+### Beeswarm plot
+```{r, echo = TRUE, eval = TRUE}
+counts_normalized_tidy <- reshape2::melt(counts_normalized)
+
+colnames(counts_normalized_tidy) <- c("sgRNA", "sample_name", "count")
+
+counts_normalized_tidy <- cbind(counts_normalized_tidy, coldata[match(counts_normalized_tidy$sample_name, coldata$sample), ])
+
+counts_normalized_tidy$condition <- factor(counts_normalized_tidy$condition, 
+                              levels = c("CY", "Linezolid"))
+
+counts_normalized_tidy$induction <- factor(counts_normalized_tidy$induction, 
+                              levels = c("minATC", "plusATC"))
+
+counts_normalized_plot <- ggplot(counts_normalized_tidy, 
+                   aes(x = condition, y = count, col = induction, group = interaction(replicate, induction, condition))) + 
+                       geom_quasirandom(dodge.width = 1) +
+                       scale_y_continuous(label = comma) +
+                       scale_color_manual(values = c("grey", "tomato")) +
+                       labs(x = NULL, y = "Normalized counts") + 
+                       theme_classic(base_size = 16) 
+
+counts_normalized_sum <- data.frame("sum" = colSums(counts_normalized), coldata)
+counts_normalized_sum$condition <- factor(counts_normalized_sum$condition, levels = c("CY", "Linezolid"))
+
+counts_normalized_barplot <- ggplot(counts_normalized_sum, 
+                    aes(x = condition,  y = sum,  fill = induction,  group = interaction(replicate, induction, condition), label = sum)) + 
+                    geom_col(position = position_dodge(width = 1), col = "black") + 
+                    geom_text(angle = 90, vjust = 0.5, hjust = 1, position = position_dodge(width = 1), show.legend = FALSE) + 
+                    scale_y_continuous(label = comma) + 
+                    scale_fill_manual(values = c("grey", "tomato")) + 
+                    labs(x = NULL, y = "Total count") + 
+                    theme_classic(base_size = 16) + 
+                    theme(axis.text.x = element_blank())
+
+counts_normalized_wrap_plots <- wrap_plots(counts_normalized_barplot, counts_normalized_plot + theme(legend.position = "none"), 
+                                guides = "collect", 
+                                ncol = 1, heights = c(0.3, 1))
+
+counts_normalized_wrap_plots
+
+```
+
+
+### Heatmap
+```{r, echo = TRUE, eval = TRUE}
+# Copy the data
+counts_normalized_df_heatmap <- counts_normalized
+# Change sample names
+colnames(counts_normalized_df_heatmap) <- paste(coldata$condition, 
+                                             coldata$induction, 
+                                             coldata$replicate, 
+                                             sep = "_")
+
+# Draw the heatmap
+counts_normalized_heatmap <- pheatmap(t(counts_normalized_df_heatmap),
+                           show_colnames = FALSE,
+                           show_rownames = TRUE,
+                           col = viridis(n = 100, option = "magma"), 
+                           main = "Normalized counts",
+                           clustering_method = "ward.D",
+                           legend = TRUE
+                           ) 
+
+counts_normalized_heatmap
+```
+
+> Question:
+What has happened to the read counts now that they have been normalized? What is better for comparison between samples, the raw counts or the normalized counts?
+
+> Question:
+Would plotting on logarithmic or linear scale now work better? 
+
+>Challenge:
+Adapt the plots by plotting in logarithmic fashion instead of linear. 
+Hint: if you get a error that says something with "NA/NaN/Inf", think about what happens if you take a logarithmic value of 0 (zero). How would you prevent this?
+
+
+### Principal Component Analysis
+The heatmap above already starts on the next step: comparing samples with each other. Naturally, we want replicates to be similar to each other in terms of the composition of the remaining sgRNAs. For this, we can for example, look at the individual sgRNAs, to see if they are similar between replicates.
+
+```{r, echo = FALSE, eval = TRUE}
+datatable(counts_normalized)
+```
+
+However, looking through thousands of sgRNAs across dozens of samples is hard.
+So instead, we can visualize this.
+For example, we can look at the composition of the sgRNA targeting _murE_ (a gene involved in cell wall biosynthesis):
+```{r, echo = FALSE, eval = TRUE}
+sample_space <- data.frame(coldata, t(counts_normalized))
+rownames(sample_space) <- paste(coldata$condition, 
+                                coldata$induction, 
+                                coldata$replicate, 
+                                sep = "_")
+sample_space_filt <- sample_space[,1:4]
+sample_space_filt$LKIFANNM_01431_gR23r <- sample_space[,grep("LKIFANNM_01431_gR23r",colnames(sample_space))]
+sample_space_filt$sample <- rownames(sample_space)
+
+plot <- ggplot(sample_space_filt,
+       aes(x = sample,
+           y = LKIFANNM_01431_gR23r,
+           fill = condition)) +
+    geom_col() +
+    scale_fill_brewer(palette = "Dark2") +
+    labs(
+        x = "Sample",
+        y = "Normalized count"
+    ) +
+    theme_bw(base_size = 16) +
+    theme(
+        panel.grid = element_blank(),
+        axis.text.x = element_text(angle = 45, hjust = 1)
+    )
+
+plot
+```
+
+```{r, echo = FALSE, eval = TRUE}
+rm(plot)
+rm(sample_space)
+```
+We see that the sgRNA count for the plusATC samples is lower than the count in the minATC samples.
+This makes sense, _murE_ is a well known essential gene.
+
+But we dont have just one sgRNA, we have more, so let's add another one to the plot. We add the sgRNA that targets _deoC_, deoxyribose-phosphate aldolase.
+```{r, echo = FALSE, eval = TRUE}
+sample_space <- data.frame(coldata, t(counts_normalized))
+rownames(sample_space) <- paste(coldata$condition, 
+                                coldata$induction, 
+                                coldata$replicate, 
+                                sep = "_")
+plot <- ggplot(sample_space, 
+       aes(LKIFANNM_01431_gR23r, LKIFANNM_00782_gR107r, 
+           col = condition, 
+           shape = induction)) + 
+  geom_point(size = 10) + 
+  scale_color_brewer(palette = "Dark2") + 
+  scale_shape_manual(values = c("-", "+")) + 
+  guides(shape = guide_legend(override.aes = list(size = 10)), 
+         color = guide_legend(override.aes = list(size = 3))) +
+  labs(x = "Normalized count sgRNA murE", 
+       y = "Normalized count sgRNA deoC") +
+  theme_bw(base_size = 16) + 
+  theme(panel.grid = element_blank())
+
+plot
+
+```
+
+```{r, echo = FALSE, eval = TRUE}
+rm(plot)
+rm(sample_space)
+```
+
+Now, this plot sure gives some information on which samples are more similar to which other samples, but it highly depends on which sgRNAs we plot on either axis. In our library, we have 4326 different sgRNAs, so `r format(choose(4326, 2), big.mark = ",")` unique different combinations of any two sgRNAs. That is not feasible to plot. 
+
+The good news is, we don't have to. Most combinations of 2 sgRNAs will not give any information whatsoever (imagine plotting two sgRNAs that both target neutral genes). The information we're interested in, is which sgRNAs would separate samples the most. Because that means they explain the largest differences between the samples in terms of sgRNA counts. In other words, we want to show where most of the spread, or most of the variance, in sgRNA counts is hiding.  
+
+You can imagine the plot above actually having 4326, instead of just 2 axes. The trick we're going to apply, is to rotate this 4326-dimensional "plot" until we find the angle under which most of the spread would be on the x-axis. We maximize the variance on the first axis. That new axis is called a principal component (PC): it's a linear combination of all the sgRNAs to maximize visualization of spread in the sgRNA counts. We then repeat that, defining new axes, so the second axis (the y-axis) comprises the second-largest source of spread between the samples. This is called a principal component analysis (PCA).  
+
+This means we're looking at spread, or variance. But higher counts will have more spread: there is just more uncertainty in measuring larger effects (wherever you look in any science; imagine weighing 10 or 100 grams of agarose: where do you expect to be most off, regardless of how precise you try to be?). This is a well-known statistical artifact: the mean and variance are coupled. But because we use variance as our measure of interest, this means we will focus too much on higher counts. Their effects will dominate and dwarf the contributions of lower counts. The sgRNAs with lower counts can be just as interesting from the biology perspective. So we want to counter that.  
+
+To do that, we can take a logarithm. But then we have the opposite problem: a focus on low counts. To balance these biases, we can use two normalizations: a variance-stabilizing transformation, or taking a regularized logarithm. Both are implemented in DESeq2, as `vst()` and `rlog()`, respectively. In this analysis we use 'rlog()' for our principal component analysis.
+
+Perform the rlog transformation
+```{r warning = FALSE, echo = TRUE, eval = TRUE}
+rlog_results <- rlog(dds, blind = TRUE)
+```
+
+Compute PCA:
+```{r, echo = TRUE, eval = TRUE}
+pcaData <- plotPCA(rlog_results, 
+                   intgroup = c("condition", "induction", "replicate"), 
+                   returnData = TRUE, 
+                   ntop = nrow(rlog_results))
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+```
+
+Plot
+```{r, echo = TRUE, eval = TRUE}
+PCA_plot_full <- ggplot(pcaData, 
+       aes(x = PC1, 
+           y = PC2, 
+           color = condition, 
+           shape = induction)) +
+  geom_vline(xintercept = 0, linewidth = 0.5) + 
+  geom_hline(yintercept = 0, linewidth = 0.5) + 
+  geom_point(size = 10) +
+  scale_color_brewer(palette = "Dark2") + 
+  scale_shape_manual(values = c("-", "+")) + 
+  xlab(paste0("PC1: ", format(percentVar[1], digits = 3), "% variance")) +
+  ylab(paste0("PC2: ", format(percentVar[2], digits = 3), "% variance")) + 
+  guides(shape = guide_legend(override.aes = list(size = 10)), 
+         color = guide_legend(override.aes = list(size = 3))) +
+  coord_fixed() +
+  theme_classic(base_size = 16) + 
+  theme(panel.grid = element_blank())
+
+PCA_plot_full
+```
+
+> Question:
+What information can you deduce from the PCA plot?
+
+> Question:
+If your uninduced samples do not group together, what could be reason for this? How could you improve your data?
+
+From this PCA plot, we can see that all samples of the same condition look like the others. In addition, we can see that there is a large amount of spread amongst the induced samples. If there is one sample that is very different from the others, this will influence your downstream analysis, as the standard deviation between your samples becomes much larger, resulting in less significant hits. To correct for this, it is OK to filter your samples. This is the reason we have done four replicates, so that we can remove a sample, without losing the ability to do statistical testing.
+
+To correct the data, we could to find out which samples are the outliers.
+
+```{r, echo = FALSE, eval = TRUE}
+datatable(pcaData)
+```
+
+```{r, echo = TRUE, eval = FALSE}
+pcaData
+```
+
+For further analysis, you could filter out data to reduce variability, and rerun the PCA plot to see how this improves our data.
+
+For example:
+```{r, echo = TRUE, eval = FALSE}
+filter_samples <- c("SM_X_sample", "SM_Y_sample")
+
+coldata <- coldata[!(rownames(coldata) %in% filter_samples), ]
+counts <- counts[ , !(colnames(counts) %in% filter_samples)]
+
+dds <- DESeqDataSetFromMatrix(countData = counts, 
+                                   colData = coldata, 
+                                   design = ~ condition * induction)
+
+rlog_results <- rlog(dds, blind = TRUE)
+
+pcaData <- plotPCA(rlog_results, 
+                   intgroup = c("condition", "induction", "replicate"), 
+                   returnData = TRUE, 
+                   ntop = nrow(rlog_results))
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+PCA_plot_filt <- ggplot(pcaData, 
+       aes(x = PC1, 
+           y = PC2, 
+           color = condition, 
+           shape = induction)) +
+  geom_vline(xintercept = 0, linewidth = 0.5) + 
+  geom_hline(yintercept = 0, linewidth = 0.5) + 
+  geom_point(size = 10) +
+  scale_color_brewer(palette = "Dark2") + 
+  scale_shape_manual(values = c("-", "+")) + 
+  xlab(paste0("PC1: ", format(percentVar[1], digits = 3), "% variance")) +
+  ylab(paste0("PC2: ", format(percentVar[2], digits = 3), "% variance")) + 
+  guides(shape = guide_legend(override.aes = list(size = 10)), 
+         color = guide_legend(override.aes = list(size = 3))) +
+  coord_fixed() +
+  theme_classic(base_size = 16) + 
+  theme(panel.grid = element_blank())
+
+PCA_plot_filt
+
+```
+
+# Differential enrichment analysis
+## Prepare for the result extraction
+Time to get to business! Once we know our data is sound, we want to know which sgRNAs show differential enrichment upon dCas9 induction, and which behave differently between the conditions. The differential enrichment of an sgRNA is a proxy for target gene fitness. 
+
+We're looking to compute three effects:
+
+1) The log2 fold change per sgRNA between average counts in induced and uninduced samples in the control condition.
+2) The log2 fold change per sgRNA between average counts in induced and uninduced samples in the exposed condition.
+3) The difference in log2 fold change per sgRNA between those two conditions.
+
+Since we now want to do hypothesis tests comparing groups of samples with each other, we have to tell DESeq2 what these groups are:
+
+```{r warning = FALSE, echo = TRUE, eval = TRUE}
+dds <- DESeqDataSetFromMatrix(countData = counts, 
+                                   colData = coldata, 
+                                   design = ~ condition * induction)
+```
+
+In this command (that we have also ran previously), we specify the design of our experiment to DESeq2. We tell DESeq2 to explain the count changes per sgRNA between samples on the basis of the condition and the induction. 
+
+In other words: "Are there differences between conditions and induction?" 
+
+We use the `*` to model the interaction: we expect there will be different fold changes between conditions based on the dCas9-induction. In fact, that is exactly what we're interested in here: 
+1) which sgRNAs have a significant fold change upon induction in the control condition
+2) which sgRNAs have a significant fold change upon induction in the exposed condition
+3) which sgRNAs have a significant different fold change in the control condition compared to the exposed condition. 
+This last question is what we call the **interaction**.  
+
+Now, when we calculate the fold changes, we want to divide the normalized counts of the induced samples by the uninduced ones (+/-), not the other way around (-/+). In addition, when calculating the interactions, we want to subtract the exposed fitness values from the control ones. Another way of saying this, is setting the control condition as our reference, that we then compare our treatments of interest.
+
+In our setup, the "CY" samples are the reference group for the condition group, whilst the "minATC" samples are the reference group for the induction. It's wise to set this explicitly at this stage, so that we don't run into interpretation troubles later on:
+```{r, echo = TRUE, eval = TRUE}
+dds$condition <- relevel(dds$condition, ref = "CY")
+dds$induction <- relevel(dds$induction, ref = "minATC")
+```
+
+You can then let DESeq2 compute the required parameters, fit the model, and perform hypothesis testing all in one simple line:
+```{r warning = FALSE, echo = TRUE, eval = TRUE}
+dds <- DESeq(dds)
+```
+
+That was the main job. Now we can ask for the coefficients that were computed:
+```{r, echo = TRUE, eval = TRUE}
+resultsNames(dds)
+```
+
+This is the core of results extraction. So some understanding of what this output means is important. 
+
+* The coefficient `Intercept` is the difference between the reference group and 0 ("where does the line cut the y-axis?"). Mostly we're not interested in it, but it needs to be there and determines a baseline effect per sgRNA. 
+* The coefficient `condition_Linezolid_vs_CY` is an estimate of the log2 fold change between the two conditions, in the reference group of ATC (which we set to "minATC"). So: $log_2\frac{Linezolid_{minATC}}{CY_{minATC}}$. Also not necessarily interesting, since we want to compare induced with uninduced samples. 
+* The coefficient `induction_plusATC_vs_minATC` is an estimate of the log2 fold change between induced vs uninduced samples, in the background reference group (which we set to CY). So: $log_2\frac{plusATC_{CY}}{minATC_{CY}}$. This is interesting, this is the first of the three effects we want to know. 
+* The coefficient `conditionLinezolid.inductionplusATC` is an estimate of the difference in log2 fold change per sgRNA between those two backgrounds. So: $log_2\frac{plusATC_{Linezolid}}{minATC_{Linezolid}} - log_2\frac{plusATC_{CY}}{minATC_{CY}}$. This is the interaction effect, and this is the third of the three effects we want to know. 
+
+You may notice only two out of three of the effects we're interested are computed directly. However, the other effect (fitness within the linezolid condition) can be computed from these: $log_2\frac{plusATC_{Linezolid}}{minATC_{Linezolid}} = log_2\frac{plusATC_{CY}}{minATC_{CY}} + (log_2\frac{plusATC_{Linezolid}}{minATC_{Linezolid}} - log_2\frac{plusATC_{CY}}{minATC_{CY}})$. So, we're all set to extract our results. 
+
+
+## Fitness in CY
+To extract the results, we have previously already set our cutoff values
+
+```{r, echo = TRUE, eval = TRUE} 
+#The alpha cutoff value was set to
+print(paste0("alpha_test: ", alpha_test))
+
+#The log2FC cutoff value was set to
+print(paste0("log2FC_test: ", log2FC_test))
+
+```
+
+We will extract the results of a specific coefficient with the `results()` function:
+```{r, echo = TRUE, eval = TRUE}
+results_CY <- results(dds, 
+                  name = "induction_plusATC_vs_minATC", 
+                  alpha = alpha_test,
+                  lfcThreshold = log2FC_test)
+```
+The alpha has been set to 0.05, thus accept a false positive risk of 5%, and consider a fitness effect to be significantly different from the chosen log2fc value if the p-value dives below 0.05. Please remember that we only pick this value for historical reasons: it's an arbitrary choice that we pick purely due to conventions grown out of habituation and coincidence.  
+
+The threshold for the Log2FC is arbitrary, and can be set to other values. Depending on how strict your want, you can increase or decrease this value. We have chosen 1 here.
+
+We can easily ask for a quick overview summary:
+```{r, echo = TRUE, eval = TRUE}
+summary(results_CY)
+```
+
+So, we got `r sum(results_CY$padj<alpha_test & results_CY$log2FoldChange>log2FC_test, na.rm = TRUE)` sgRNAs that were significantly enriched (i.e., fitness gain upon knockdown in CY, i.e., target genes were "costly"), and `r sum(results_CY$padj<alpha_test & results_CY$log2FoldChange< -log2FC_test, na.rm = TRUE)` sgRNAs that were significantly depleted (i.e., fitness loss upon knockdown in CY, i.e., target genes were "essential").  
+
+Moreover, the summary shows you if sgRNAs were excluded because of extreme counts (outliers) or low confidence (consistent low counts). This matters too, of course. You will see this in the table as either or both p-values and log2FC estimates are set to `NA`. Read [here](https://www.bioconductor.org/packages/devel/bioc/vignettes/DESeq2/inst/doc/DESeq2.html#pvaluesNA) when that happens in your own project to understand what it means.  
+
+The table looks like:
+```{r echo = FALSE, eval = TRUE}
+datatable(as.data.frame(results_CY))
+```
+
+In this table: 
+
+* the `baseMean` is the average normalized count per sgRNA over **all** samples (regardless of background or treatment). It's not of interest for your output, but can give an idea of sgRNA abundance. Very low counts give high p-values, so it could be informative if for instance you don't get hits you would expect.
+* `log2FoldChange` is our fitness effect of interest. This is what we're after.
+* `lfcSE` is the standard error for the log2FC effect.
+* `stat` is the test statistic (as you have for every hypothesis test).
+* `pvalue` is the **uncorrected** p-value. **Do not use this** or statisticians will hunt you to the edge of the earth.
+* `padj` is the adjusted p-value. **Use this**.  This p-value is corrected for multiple testing.
+
+Why do we need to adjust p-values? Because the number of false positives inflates dramatically with the number of tests we perform (here as many as sgRNAs, so 4326 tests). Here is a small example to illustrate:
+
+* Suppose we do three tests, all three with an $\alpha$ (accepted false positive rate) of 5%: $\alpha = 0.05$.
+* The probability that one test gives a false positive is thus $0.05 = 5\%$.
+* Then the probability that one test does not give a false positive is $1 − 0.05 = 0.95 = 95\%$.
+* Then the probability that all three tests give a false positive is $0.05 * 0.05 * 0.05 = 0.05^3 = 0.000125 = 0.0125\%$.
+* So the probability that none of the three tests gives a false positive is $(1−0.05)^3 = 0.857375 = 85.7375\%$.
+* Lastly, the probability that at least one of these tests gives a false positive is then $1 − (1 − 0.05)^3 = 0.142625 = 14.2625\%$.  
+
+So the true $\alpha$, i.e. the probability that at least one of the tests yields a false positive, becomes about 14.3% here, instead of 5%! This number is called the Family-Wise Error Rate (FWER) and this problem is known as multiple testing, or the multiple comparisons problem. There are various ways to correct for it, the most well-known being the Bonferroni correction and the False Discovery Rate (FDR, also known as Benjamin-Hochberg procedure). The latter is used here by default and I recommend to keep it that way. Always mention how p-values were adjusted in your manuscript.  
+
+These results can be visualized using a volcano plot
+```{r, echo = TRUE, eval = TRUE}
+# First accumulate the data to plot in one data frame:
+results_CY_df_volcanoplot <- as.data.frame(results_CY)
+results_CY_df_volcanoplot <- cbind("sgRNA" = rownames(results_CY_df_volcanoplot), results_CY_df_volcanoplot)
+results_CY_df_volcanoplot <- cbind(results_CY_df_volcanoplot, "target_name" = sgRNA_information$target_name[match(results_CY_df_volcanoplot$sgRNA, sgRNA_information$sgRNA_name)])
+
+# Now plot:
+results_CY_volcanoplot <- ggplot(results_CY_df_volcanoplot, 
+                    aes(x = log2FoldChange, 
+                        y = -log10(padj), 
+                        text = paste(sgRNA, 
+                                     "<br>",
+                                     target_name, 
+                                     "<br>log2FC: ", format(log2FoldChange, digits = 3),
+                                     "<br>Padj: ",format(padj, digits = 3)),
+                        fill = ifelse(padj < alpha_test & abs(log2FoldChange) > log2FC_test,
+                                      yes = paste0("P<sub>adj</sub>&lt;", alpha_test),
+                                      no = paste0("P<sub>adj</sub>&ge;", alpha_test)))) + 
+  geom_hline(yintercept = -log10(alpha_test), linewidth = 0.5) +
+  geom_vline(xintercept = log2FC_test, linewidth = 0.5) +
+  geom_vline(xintercept = -log2FC_test, linewidth = 0.5) +
+  geom_point(size = 2, shape = 21) +
+  labs(x = "Fitness in CY (log<sub>2</sub>FC)", 
+       y = "P<sub>adj</sub>") + 
+  scale_fill_manual(values = c("grey", "tomato")) + 
+  scale_y_continuous(oob = oob_squish_infinite, 
+                     breaks = seq(0, 210, by = 10), 
+                     labels = c("1", paste0("10<sup>-", seq(10, 210, by = 10), "</sup>"))) + 
+  theme_classic(base_size = 16) + 
+  theme(legend.position = "none", 
+        axis.title.x = element_markdown(), 
+        axis.title.y = element_markdown(), 
+        axis.text.y = element_markdown())
+
+results_CY_volcanoplot
+```
+
+It's easy to convert this plot an interactive plot, so that you can hover over points and see the data associated with each of them, e.g., the target gene:
+```{r, echo = TRUE, eval = TRUE, fig.width = 10, fig.asp = 1 }
+ggplotly(results_CY_volcanoplot)
+```
+
+## Fitness in linezolid exposed condition
+As explained above, there is no coefficient that estimates this effect directly, but by definition it's the same as adding the interaction effect to the main effect in CY computed above. We can do this manually, but DESeq2 conveniently already has a built-in way to extract such results:
+```{r, echo = TRUE, eval = TRUE}
+results_linezolid <- results(dds, 
+                    contrast = list(c("induction_plusATC_vs_minATC", "conditionLinezolid.inductionplusATC")), 
+                    alpha = alpha_test,
+                    lfcThreshold = log2FC_test)
+```
+
+These results are as follow:
+```{r, echo = FALSE, eval = TRUE}
+datatable(as.data.frame(results_linezolid))
+```
+
+We can easily ask for a quick overview summary:
+```{r, echo = TRUE, eval = TRUE}
+summary(results_linezolid)
+```
+
+These results can also be visualized using a volcano plot:
+```{r, echo = TRUE, eval = TRUE}
+# First accumulate the data to plot in one data frame:
+results_linezolid_df_volcanoplot <- as.data.frame(results_linezolid)
+results_linezolid_df_volcanoplot <- cbind("sgRNA" = rownames(results_linezolid_df_volcanoplot), results_linezolid_df_volcanoplot)
+results_linezolid_df_volcanoplot <- cbind(results_linezolid_df_volcanoplot, "target_name" = sgRNA_information$target_name[match(results_linezolid_df_volcanoplot$sgRNA, sgRNA_information$sgRNA_name)])
+
+
+# Now plot:
+results_linezolid_volcanoplot <- ggplot(results_linezolid_df_volcanoplot, 
+                    aes(x = log2FoldChange, 
+                        y = -log10(padj), 
+                        text = paste(sgRNA, 
+                                     "<br>",
+                                     target_name, 
+                                     "<br>log2FC: ", format(log2FoldChange, digits = 3),
+                                     "<br>Padj: ",format(padj, digits = 3)),
+                        fill = ifelse(padj < alpha_test & abs(log2FoldChange) > log2FC_test,
+                                      yes = paste0("P<sub>adj</sub>&lt;", alpha_test),
+                                      no = paste0("P<sub>adj</sub>&ge;", alpha_test)))) + 
+  geom_hline(yintercept = -log10(alpha_test), linewidth = 0.5) +
+  geom_vline(xintercept = log2FC_test, linewidth = 0.5) +
+  geom_vline(xintercept = -log2FC_test, linewidth = 0.5) +
+  geom_point(size = 2, shape = 21) +
+  labs(x = "Fitness in linezolid (log<sub>2</sub>FC)", 
+       y = "P<sub>adj</sub>") + 
+  scale_fill_manual(values = c("grey", "tomato")) + 
+  scale_y_continuous(oob = oob_squish_infinite, 
+                     breaks = seq(0, 250, by = 10), 
+                     labels = c("1", paste0("10<sup>-", seq(10, 250, by = 10), "</sup>"))) + 
+  theme_classic(base_size = 16) + 
+  theme(legend.position = "none", 
+        axis.title.x = element_markdown(), 
+        axis.title.y = element_markdown(), 
+        axis.text.y = element_markdown())
+
+results_linezolid_volcanoplot
+```
+
+And again as interactive plot
+```{r, echo = TRUE, eval = TRUE, fig.width = 10, fig.asp = 1 }
+ggplotly(results_linezolid_volcanoplot)
+```
+
+
+## Fitness difference (control vs exposed)
+In our analysis, this is our main interest. The entire experimental setup was aimed at isolating the difference in fitness per sgRNA between the control and exposed conditions. Again, this difference is called the **interaction**. Extract the interaction results and call the significant interactions here. Again, this is dependent on the cutoffs that were set earlier.
+```{r, echo = TRUE, eval = TRUE}
+results_interaction <- results(dds, 
+                   name = "conditionLinezolid.inductionplusATC", 
+                   alpha = alpha_test,
+                   lfcThreshold = log2FC_test)
+
+results_interaction$interaction <- ifelse(results_interaction$padj < alpha_test & abs(results_interaction$log2FoldChange) > log2FC_test, "yes", "no")
+
+```
+
+These results are as follow:
+```{r, echo = FALSE, eval = TRUE}
+datatable(as.data.frame(results_interaction))
+```
+
+And summarized:
+```{r, echo = FALSE, eval = TRUE}
+summary(results_interaction)
+```
+
+From these results, we can see that we have some hits!
+Let's aggregate all results into one data frame and plot. 
+```{r, echo = TRUE, eval = TRUE}
+results_compiled <- data.frame("sgRNA" = sgRNA_information$sgRNA_name, 
+                            "target" = sgRNA_information$target_name, 
+                            "CY_log2FC" = results_CY$log2FoldChange, 
+                            "CY_padj" = results_CY$padj, 
+                            "linezolid_log2FC" = results_linezolid$log2FoldChange, 
+                            "linezolid_padj" = results_linezolid$padj, 
+                            "interaction_log2fc" = results_interaction$log2FoldChange,
+                            "interaction_padj" = results_interaction$padj)
+```
+
+These results in the following:
+```{r echo = FALSE, eval = TRUE}
+datatable(results_compiled)
+```
+
+For a comprehensive overview, we can plot these results in a scatter plot:
+
+```{r, echo = TRUE, eval = TRUE, fig.width = 7, fig.asp = 1 }
+results_interaction_scatterplot <- ggplot(results_compiled, 
+                 aes(x = CY_log2FC, 
+                     y = linezolid_log2FC, 
+                     text = paste(sgRNA, "<br>", 
+                                  target, "<br>log2FC: ",
+                                  format(interaction_log2fc, digits = 3), "<br>Padj: ",
+                                  format(interaction_padj, digits = 3)),
+                     size = -log10(interaction_padj),
+                     fill = ifelse(interaction_padj < alpha_test & abs(interaction_log2fc) > log2FC_test ,
+                                   yes = paste0("P<sub>adj</sub>&lt;", alpha_test),
+                                   no = paste0("P<sub>adj</sub>&ge;", alpha_test)))) + 
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  geom_vline(xintercept = 0, linewidth = 0.5) +
+  geom_abline(intercept = 0, slope = 1, linewidth = 0.5) + 
+  geom_point(shape = 21) +
+  labs(x = "Fitness CY (log<sub>2</sub>FC)", 
+       y = "Fitness CY + linezolid (log<sub>2</sub>FC)", 
+       fill = NULL, 
+       size = "P<sub>adj</sub>") + 
+  scale_fill_manual(values = c("grey", "tomato")) +
+  scale_size_continuous(breaks = seq(0, 50, by = 10), 
+                        labels = c("1", paste0("10<sup>-", seq(10, 50, by = 10), "</sup>"))) +
+  guides(size = guide_legend(order = 2),
+         fill = guide_legend(order = 1)) +
+  coord_fixed() + 
+  theme_classic(base_size = 16) + 
+  theme(legend.title = element_markdown(size = 20), 
+        legend.text = element_markdown(size = 16), 
+        legend.box = "horizontal", 
+        axis.title.x = element_markdown(), 
+        axis.title.y = element_markdown())
+
+results_interaction_scatterplot
+```
+
+We can label the hits too:
+```{r, echo = TRUE, eval = TRUE, fig.width=7, fig.asp=1}
+results_interaction_scatterplot + 
+  geom_label_repel(aes(label = ifelse(interaction_padj < alpha_test & abs(interaction_log2fc) > log2FC_test, target, NA)), 
+                   size = 3.5, fontface = "italic", 
+                   fill = "white", 
+                   show.legend = FALSE)
+```
+
+Or browse the results in an interactive plot:
+```{r, echo = TRUE, eval = TRUE, fig.width = 10, fig.asp = 1 }
+ggplotly(results_interaction_scatterplot)
+```
+
+# Analyse significant hits for enriched KEGG pathways
+We can analyse the significant interaction hits for pathway enrichment. This will tell something about the function of the significant hits in the cell's biology.
+For this, we will feed the locus tags of the significant hits to the KEGG database (internet connection required), which will return the pathways that are enriched in your dataset. These results can be visualized in a dotplot.
+
+Note: the parameters for `enrichKEGG()` are deliberately widened here, to return results. For your analysis, play with the parameters to see how your results change. What makes sense in light of your condition?
+  
+```{r, echo = TRUE, eval = TRUE}  
+  subset_KEGG <- results_interaction$log2FoldChange[results_interaction$interaction %in% "yes"]
+  names(subset_KEGG) <- all_match_locus_tags$formal_tag[match(sub("_[^_]+$", "", rownames(results_interaction))[results_interaction$interaction %in% "yes"], all_match_locus_tags$prokka_tag)]
+  subset_KEGG <- subset_KEGG[!is.na(names(subset_KEGG))]
+  names(subset_KEGG) <- sub("SPV_", "SPD_", names(subset_KEGG))
+  subset_KEGG_results <- enrichKEGG(names(subset_KEGG) , organism = "spd",pvalueCutoff = 0.5, minGSSize = 5, qvalueCutoff = 0.5)
+  KEGG_enriched_dotplot <- dotplot(subset_KEGG_results)
+  
+  KEGG_enriched_dotplot
+```  
+  
+We can also visualize the results on the pathway's map. 
+The full extent of this function's results will be written to your "results" folder
+```{r, echo = TRUE, eval = FALSE}  
+  if (length(subset_KEGG_results$ID) > 0) {
+    for (i in 1:length(subset_KEGG_results$ID)) {
+      pathway <- subset_KEGG_results$ID[i]
+      pathview(gene.data = subset_KEGG, 
+               pathway.id = pathway, 
+               species = "spd", 
+               gene.idtype="KEGG", 
+               same.layer=FALSE, 
+               low=list(gene="#d73027"),
+               mid = list(gene = "#ffffbf"), 
+               high=list(gene="#1df4c0"),
+               limit = list(gene = max(abs(subset_KEGG)), cpd = 1),
+               new.signature=TRUE)
+      files_to_move <- list.files(path = ".", pattern = paste0("^",pathway,".*\\.png$"), full.names = TRUE)
+      file.rename(files_to_move, file.path("./results/", basename(files_to_move)))
+      files_to_remove <- list.files(pattern = paste0("^", pathway, ".*"), full.names = TRUE)
+      file.remove(files_to_remove)
+    }
+  }
+
+```
+
+```{r, eval = TRUE, echo = FALSE}  
+  if (length(subset_KEGG_results$ID) > 0) {
+    for (i in 1:length(subset_KEGG_results$ID)) {
+      pathway <- subset_KEGG_results$ID[i]
+      pathview(gene.data = subset_KEGG, 
+               pathway.id = pathway, 
+               species = "spd", 
+               gene.idtype="KEGG", 
+               same.layer=FALSE, 
+               low=list(gene="#d73027"),
+               mid = list(gene = "#ffffbf"), 
+               high=list(gene="#1df4c0"),
+               limit = list(gene = max(abs(subset_KEGG)), cpd = 1),
+               new.signature=TRUE)
+      files_to_move <- list.files(path = ".", pattern = paste0("^",pathway,".*\\.png$"), full.names = TRUE)
+      file.rename(files_to_move, file.path("../results/", basename(files_to_move)))
+      files_to_remove <- list.files(pattern = paste0("^", pathway, ".*"), full.names = TRUE)
+      file.remove(files_to_remove)
+    }
+  }
+
+```
+
+# Writing results to a file
+We can easily save tables and figures using the "writexl" package and ggplot packages:
+```{r, eval = FALSE, echo = TRUE}
+results_CY_xlsx <- cbind("sgRNA" = rownames(results_CY), 
+                    "target_name" = sgRNA_information$target_name[match(rownames(results_CY), sgRNA_information$sgRNA_name)],
+                    as.data.frame(results_CY),
+                    "differential_enriched" = ifelse(results_CY$padj < alpha_test & abs(results_CY$log2FoldChange) > log2FC_test, "Yes", "No"))
+
+results_linezolid_xlsx <- cbind("sgRNA" = rownames(results_linezolid), 
+                    "target_name" = sgRNA_information$target_name[match(rownames(results_linezolid), sgRNA_information$sgRNA_name)],
+                    as.data.frame(results_linezolid),
+                    "differential_enriched" = ifelse(results_linezolid$padj < alpha_test & abs(results_linezolid$log2FoldChange) > log2FC_test, "Yes", "No"))
+
+results_interaction_xlsx <- cbind("sgRNA" = rownames(results_interaction), 
+                    "target_name" = sgRNA_information$target_name[match(rownames(results_interaction), sgRNA_information$sgRNA_name)],
+                    as.data.frame(results_interaction),
+                    "differential_enriched" = ifelse(results_interaction$padj < alpha_test & abs(results_interaction$log2FoldChange) > log2FC_test, "Yes", "No"))
+
+write_xlsx(list(
+           "CY" = results_CY_xlsx,
+           "Linezolid" = results_linezolid_xlsx,
+           "Interaction" = results_interaction_xlsx), 
+           path = "./results/results_interaction.xlsx", 
+           col_names = TRUE, 
+           format_headers = FALSE)
+
+ggsave("./results/counts_raw_plot.png",counts_raw_plot, width = 10, height = 6, dpi = 300)
+ggsave("./results/counts_raw_barplot.png",counts_raw_barplot, width = 10, height = 6, dpi = 300)
+ggsave("./results/counts_wrap_plots.png",counts_wrap_plots, width = 10, height = 8, dpi = 300)
+ggsave("./results/counts_heatmap.png", counts_heatmap, width = 15, height = 10, dpi = 300)
+ggsave("./results/counts_normalized_wrap_plots.png",counts_normalized_wrap_plots, width = 10, height = 8, dpi = 300)
+ggsave("./results/counts_normalized_heatmap.png", counts_normalized_heatmap, width = 15, height = 10, dpi = 300)
+ggsave("./results/PCA_plot_full.png", PCA_plot_full, width = 10, height = 10, dpi = 300)
+if (exists("PCA_plot_filt") && !is.null(PCA_plot_filt)) {
+  ggsave("./results/PCA_plot_filt.png", PCA_plot_filt, width = 10, height = 10, dpi = 300)
+}
+ggsave("./results/results_CY_volcanoplot.png", results_CY_volcanoplot, width = 10, height = 10, dpi = 300)
+ggsave("./results/results_linezolid_volcanoplot.png", results_linezolid_volcanoplot, width = 10, height = 10, dpi = 300)
+ggsave("./results/results_interaction_scatterplot.png", results_interaction_scatterplot, width = 10, height = 10, dpi = 300)
+```
+
+```{r, eval = TRUE, echo = FALSE}
+#Only for me, not for thee
+results_CY_xlsx <- cbind("sgRNA" = rownames(results_CY), 
+                    "target_name" = sgRNA_information$target_name[match(rownames(results_CY), sgRNA_information$sgRNA_name)],
+                    as.data.frame(results_CY),
+                    "differential_enriched" = ifelse(results_CY$padj < alpha_test & abs(results_CY$log2FoldChange) > log2FC_test, "Yes", "No"))
+
+results_linezolid_xlsx <- cbind("sgRNA" = rownames(results_linezolid), 
+                    "target_name" = sgRNA_information$target_name[match(rownames(results_linezolid), sgRNA_information$sgRNA_name)],
+                    as.data.frame(results_linezolid),
+                    "differential_enriched" = ifelse(results_linezolid$padj < alpha_test & abs(results_linezolid$log2FoldChange) > log2FC_test, "Yes", "No"))
+
+results_interaction_xlsx <- cbind("sgRNA" = rownames(results_interaction), 
+                    "target_name" = sgRNA_information$target_name[match(rownames(results_interaction), sgRNA_information$sgRNA_name)],
+                    as.data.frame(results_interaction),
+                    "differential_enriched" = ifelse(results_interaction$padj < alpha_test & abs(results_interaction$log2FoldChange) > log2FC_test, "Yes", "No"))
+
+write_xlsx(list(
+           "CY" = results_CY_xlsx,
+           "Linezolid" = results_linezolid_xlsx,
+           "Interaction" = results_interaction_xlsx), 
+           path = "../results/results_interaction.xlsx", 
+           col_names = TRUE, 
+           format_headers = FALSE)
+
+ggsave("../results/counts_raw_plot.png",counts_raw_plot, width = 10, height = 6, dpi = 300)
+ggsave("../results/counts_raw_barplot.png",counts_raw_barplot, width = 10, height = 6, dpi = 300)
+ggsave("../results/counts_wrap_plots.png",counts_wrap_plots, width = 10, height = 8, dpi = 300)
+ggsave("../results/counts_heatmap.png", counts_heatmap, width = 15, height = 10, dpi = 300)
+ggsave("../results/counts_normalized_wrap_plots.png",counts_normalized_wrap_plots, width = 10, height = 8, dpi = 300)
+ggsave("../results/counts_normalized_heatmap.png", counts_normalized_heatmap, width = 15, height = 10, dpi = 300)
+ggsave("../results/PCA_plot_full.png", PCA_plot_full, width = 10, height = 10, dpi = 300)
+if (exists("PCA_plot_filt") && !is.null(PCA_plot_filt)) {
+  ggsave("../results/PCA_plot_filt.png", PCA_plot_filt, width = 10, height = 10, dpi = 300)
+}
+ggsave("../results/results_CY_volcanoplot.png", results_CY_volcanoplot, width = 10, height = 10, dpi = 300)
+ggsave("../results/results_linezolid_volcanoplot.png", results_linezolid_volcanoplot, width = 10, height = 10, dpi = 300)
+ggsave("../results/results_interaction_scatterplot.png", results_interaction_scatterplot, width = 10, height = 10, dpi = 300)
+```
+
+# Resources
+
+* Data in this tutorial was reused from: Sewgoolam B, Janssen AB, _et al_. A functional genetic landscape of antibiotic sensitivity across the pneumococcal pangenome reveals conserved and lineage-specific vulnerabilities. *bioRxiv* (2026). <https://doi.org/10.64898/2026.02.26.708248>
+* In general, a lot of information, including frequently misunderstood concepts, code and FAQ, can be found in the DESeq2 analysis vignette: <https://www.bioconductor.org/packages/devel/bioc/vignettes/DESeq2/inst/doc/DESeq2.html>.
+* A detailed, intuitive explanation of the normalization performed by DESeq2: <https://youtu.be/UFB993xufUU>.
+
+# Session info
+
+For reproducibility.
+
+```{r, echo = FALSE, eval = TRUE}
+sessionInfo()
+```
